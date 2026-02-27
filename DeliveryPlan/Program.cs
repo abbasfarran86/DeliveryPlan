@@ -346,6 +346,11 @@ static async Task FetchWorkItemsInto(
             string state = GetField<string>(wi.Fields, "System.State") ?? "";
             string changed = GetField<string>(wi.Fields, "System.ChangedDate") ?? "";
             string assignedTo = GetIdentityDisplayName(wi.Fields, "System.AssignedTo") ?? "";
+            string start = GetField<string>(wi.Fields, "Microsoft.VSTS.Scheduling.StartDate") ?? "";
+            string target = GetField<string>(wi.Fields, "Microsoft.VSTS.Scheduling.TargetDate") ?? "";
+            string finish = GetField<string>(wi.Fields, "Microsoft.VSTS.Scheduling.FinishDate") ?? "";
+            var startDate = TryParseAdoDate(start)?.Date;
+            var endDate = (TryParseAdoDate(target) ?? TryParseAdoDate(finish))?.Date;
 
             var row = new WorkItemRow
             {
@@ -354,6 +359,8 @@ static async Task FetchWorkItemsInto(
                 Type = type,
                 State = state,
                 ChangedDate = TryParseAdoDate(changed),
+                StartDate = startDate,
+                EndDate = endDate,
                 AssignedTo = assignedTo,
                 Url = wi.Url,
                 ParentId = ExtractParentId(wi.Relations),
@@ -444,6 +451,88 @@ static List<HierarchyRow> BuildHierarchyRows(List<WorkItemRow> items)
     return result;
 }
 
+static (DateTime Start, DateTime End) ResolveGanttDates(WorkItemRow item, DateTime chartStart, DateTime chartEnd)
+{
+    var start = (item.StartDate ?? item.ChangedDate ?? chartStart).Date;
+    var end = (item.EndDate ?? item.ChangedDate ?? chartEnd).Date;
+
+    if (end < start)
+        end = start;
+
+    return (start, end);
+}
+
+static (float Offset, float Width) GetGanttBarLayout(
+    DateTime itemStart,
+    DateTime itemEnd,
+    DateTime chartStart,
+    DateTime chartEnd,
+    float timelineWidth)
+{
+    if (itemEnd < chartStart || itemStart > chartEnd)
+        return (0f, 0f);
+
+    var clippedStart = itemStart < chartStart ? chartStart : itemStart;
+    var clippedEnd = itemEnd > chartEnd ? chartEnd : itemEnd;
+
+    var totalDays = Math.Max(1, (chartEnd - chartStart).Days + 1);
+    var dayWidth = timelineWidth / totalDays;
+
+    var offset = (float)((clippedStart - chartStart).Days * dayWidth);
+    var width = (float)Math.Max(2f, ((clippedEnd - clippedStart).Days + 1) * dayWidth);
+
+    if (offset + width > timelineWidth)
+        width = Math.Max(0f, timelineWidth - offset);
+
+    return (offset, width);
+}
+
+static string GetGanttBarColor(string state)
+{
+    var normalized = (state ?? "").Trim().ToLowerInvariant();
+
+    if (normalized is "done" or "closed" or "resolved" or "completed")
+        return Colors.Green.Lighten3;
+
+    if (normalized is "active" or "in progress" or "committed")
+        return Colors.Blue.Lighten3;
+
+    if (normalized is "new" or "to do" or "todo")
+        return Colors.Grey.Lighten2;
+
+    if (normalized is "removed" or "cut" or "blocked")
+        return Colors.Red.Lighten3;
+
+    return Colors.Blue.Lighten4;
+}
+
+static string TruncateForGantt(string value, int maxLength)
+{
+    if (string.IsNullOrWhiteSpace(value))
+        return "";
+
+    var trimmed = value.Trim();
+    if (trimmed.Length <= maxLength)
+        return trimmed;
+
+    var headLength = Math.Max(0, maxLength - 3);
+    return trimmed[..headLength] + "...";
+}
+
+static string? GetPlannedRangeLabel(DateTime? startDate, DateTime? endDate)
+{
+    if (!startDate.HasValue && !endDate.HasValue)
+        return null;
+
+    if (startDate.HasValue && endDate.HasValue)
+        return $"Plan {startDate:yyyy-MM-dd} to {endDate:yyyy-MM-dd}";
+
+    if (startDate.HasValue)
+        return $"Plan start {startDate:yyyy-MM-dd}";
+
+    return $"Plan end {endDate:yyyy-MM-dd}";
+}
+
 static void GeneratePdfReport(ReportModel model, string outPdfPath)
 {
     QuestPDF.Settings.License = LicenseType.Community;
@@ -451,6 +540,31 @@ static void GeneratePdfReport(ReportModel model, string outPdfPath)
     var scopedCount = model.Items.Count(x => x.IsInScope);
     var contextCount = model.Items.Count - scopedCount;
     var hierarchyRows = BuildHierarchyRows(model.Items);
+    var defaultChartStart = model.From.Date;
+    var defaultChartEnd = model.To.Date;
+    const float ganttLabelWidth = 220f;
+    const float ganttTimelineWidth = 300f;
+
+    var ganttRows = hierarchyRows
+        .Where(x => x.Item.IsInScope)
+        .Select(x =>
+        {
+            var (start, end) = ResolveGanttDates(x.Item, defaultChartStart, defaultChartEnd);
+            return (Hierarchy: x, Start: start, End: end);
+        })
+        .ToList();
+
+    var chartStart = defaultChartStart;
+    var chartEnd = defaultChartEnd;
+    if (ganttRows.Count > 0)
+    {
+        var minStart = ganttRows.Min(x => x.Start);
+        var maxEnd = ganttRows.Max(x => x.End);
+        if (minStart < chartStart)
+            chartStart = minStart;
+        if (maxEnd > chartEnd)
+            chartEnd = maxEnd;
+    }
 
     Document.Create(document =>
     {
@@ -485,6 +599,10 @@ static void GeneratePdfReport(ReportModel model, string outPdfPath)
                     var wi = row.Item;
                     var changedText = wi.ChangedDate?.ToString("yyyy-MM-dd HH:mm") ?? "-";
                     var assignee = string.IsNullOrWhiteSpace(wi.AssignedTo) ? "Unassigned" : wi.AssignedTo;
+                    var plannedRange = GetPlannedRangeLabel(wi.StartDate, wi.EndDate);
+                    var detailsText = $"{wi.Type} | {wi.State} | {assignee}";
+                    if (!string.IsNullOrWhiteSpace(plannedRange))
+                        detailsText = $"{detailsText} | {plannedRange}";
 
                     column.Item()
                         .PaddingLeft(row.Level * 14)
@@ -508,10 +626,92 @@ static void GeneratePdfReport(ReportModel model, string outPdfPath)
                                 line.ConstantItem(120).AlignRight().Text(changedText).FontSize(9).FontColor(Colors.Grey.Darken1);
                             });
 
-                            item.Item().Text($"{wi.Type} | {wi.State} | {assignee}")
+                            item.Item().Text(detailsText)
                                 .FontSize(9)
                                 .FontColor(Colors.Grey.Darken2);
                         });
+                }
+
+                column.Item().PaddingTop(8).Text("Gantt Chart").SemiBold().FontSize(12);
+
+                if (ganttRows.Count == 0)
+                {
+                    column.Item().Text("No in-scope items available for timeline.")
+                        .FontSize(9)
+                        .FontColor(Colors.Grey.Darken1);
+                }
+                else
+                {
+                    var totalDays = Math.Max(1, (chartEnd - chartStart).Days + 1);
+                    var midDate = chartStart.AddDays(totalDays / 2);
+
+                    column.Item().Row(header =>
+                    {
+                        header.ConstantItem(ganttLabelWidth).Text("Work Item").SemiBold().FontSize(9);
+                        header.ConstantItem(ganttTimelineWidth).Column(timeline =>
+                        {
+                            timeline.Item().Row(scale =>
+                            {
+                                scale.ConstantItem(ganttTimelineWidth / 3f)
+                                    .AlignLeft()
+                                    .Text($"{chartStart:MM-dd}")
+                                    .FontSize(8)
+                                    .FontColor(Colors.Grey.Darken1);
+
+                                scale.ConstantItem(ganttTimelineWidth / 3f)
+                                    .AlignCenter()
+                                    .Text($"{midDate:MM-dd}")
+                                    .FontSize(8)
+                                    .FontColor(Colors.Grey.Darken1);
+
+                                scale.ConstantItem(ganttTimelineWidth / 3f)
+                                    .AlignRight()
+                                    .Text($"{chartEnd:MM-dd}")
+                                    .FontSize(8)
+                                    .FontColor(Colors.Grey.Darken1);
+                            });
+
+                            timeline.Item().Height(1).Background(Colors.Grey.Lighten2);
+                        });
+                    });
+
+                    foreach (var ganttRow in ganttRows)
+                    {
+                        var wi = ganttRow.Hierarchy.Item;
+                        var label = $"#{wi.Id} {TruncateForGantt(wi.Title, 42)}";
+                        var (offset, width) = GetGanttBarLayout(
+                            ganttRow.Start,
+                            ganttRow.End,
+                            chartStart,
+                            chartEnd,
+                            ganttTimelineWidth);
+                        var trailing = Math.Max(0f, ganttTimelineWidth - offset - width);
+
+                        column.Item().Row(line =>
+                        {
+                            line.ConstantItem(ganttLabelWidth)
+                                .PaddingLeft(ganttRow.Hierarchy.Level * 8)
+                                .PaddingRight(6)
+                                .Text(label)
+                                .FontSize(8);
+
+                            line.ConstantItem(ganttTimelineWidth)
+                                .Height(14)
+                                .Border(1)
+                                .BorderColor(Colors.Grey.Lighten2)
+                                .Row(timeline =>
+                                {
+                                    if (offset > 0f)
+                                        timeline.ConstantItem(offset);
+
+                                    if (width > 0f)
+                                        timeline.ConstantItem(width).Background(GetGanttBarColor(wi.State));
+
+                                    if (trailing > 0f)
+                                        timeline.ConstantItem(trailing);
+                                });
+                        });
+                    }
                 }
             });
 
@@ -711,6 +911,8 @@ sealed class WorkItemRow
     public string State { get; set; } = "";
     public string AssignedTo { get; set; } = "";
     public DateTime? ChangedDate { get; set; }
+    public DateTime? StartDate { get; set; }
+    public DateTime? EndDate { get; set; }
     public string Url { get; set; } = "";
     public int? ParentId { get; set; }
     public bool IsInScope { get; set; } = true;
